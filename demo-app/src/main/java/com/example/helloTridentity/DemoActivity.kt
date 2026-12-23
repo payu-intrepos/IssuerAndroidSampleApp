@@ -2,71 +2,40 @@ package com.example.helloTridentity
 
 import android.content.Intent
 import android.os.Bundle
-import android.util.Log
 import android.view.LayoutInflater
 import android.widget.Toast
+import androidx.activity.viewModels
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.example.helloTridentity.adapter.SimAdapter
 import com.example.helloTridentity.data.SIMCardApp
 import com.example.helloTridentity.databinding.ActivityDemoBinding
-import com.google.gson.Gson
-import com.wibmo.tridentity.sdk.TridentitySDK
-import com.wibmo.tridentity.sdk.theme.BottomSheetAuthenticationPopupConfiguration
-import com.wibmo.tridentity.sdk.theme.BottomSheetFailureScreenConfiguration
-import com.wibmo.tridentity.sdk.theme.BottomSheetPermissionPopupConfiguration
-import com.wibmo.tridentity.sdk.theme.BottomSheetRegistrationSuccessfulPopupConfiguration
-import com.wibmo.tridentity.sdk.theme.BottomSheetSimBindingProcessingPopupConfiguration
-import com.wibmo.tridentity.sdk.theme.ButtonCustomization
-import com.wibmo.tridentity.sdk.theme.ConsentScreenConfiguration
-import com.wibmo.tridentity.sdk.theme.DeRegPopupConfiguration
-import com.wibmo.tridentity.sdk.theme.HeadingContentCustomization
-import com.wibmo.tridentity.sdk.theme.LabelCustomization
-import com.wibmo.tridentity.sdk.theme.LogoConfig
-import com.wibmo.tridentity.sdk.theme.OfflineOTPScreenConfiguration
-import com.wibmo.tridentity.sdk.theme.PrimaryButtonCustomization
-import com.wibmo.tridentity.sdk.theme.SecondaryButtonCustomization
-import com.wibmo.tridentity.sdk.theme.SimBindingScreenConfiguration
-import com.wibmo.tridentity.sdk.theme.SubHeadingCustomization
-import com.wibmo.tridentity.sdk.theme.TextCustomization
-import com.wibmo.tridentity.sdk.theme.ThemeConfig
-import com.wibmo.tridentity.sdk.theme.ToolbarCustomization
-import com.wibmo.tridentity.sdk.theme.UICustomization
-import com.wibmo.tridentity.sdk.theme.TransactionHistoryScreenConfiguration
-import com.wibmo.tridentity.sdk.theme.TncScreenConfiguration
-import com.wibmo.tridentity.sdk.utils.ButtonTextTransformType
-import com.wibmo.tridentity_headless.HeadlessTridentitySDK
-import com.wibmo.tridentity_headless.di.ConfigStatusCallback
-import com.wibmo.tridentity_headless.di.DeregisterCallBack
-import com.wibmo.tridentity_headless.di.FetchFeaturesCallBack
+import com.example.helloTridentity.repository.DemoFormInputs
+import com.example.helloTridentity.viewmodel.DemoViewModel
+import com.example.helloTridentity.viewmodel.ToastMessage
 import com.wibmo.tridentity_headless.di.OfflineTransactionCallback
-import com.wibmo.tridentity_headless.di.RegistrationStatusCallBack
-import com.wibmo.tridentity_headless.di.SimInfoCallBack
-import com.wibmo.tridentity_headless.di.SimSelectorCallBack
-import com.wibmo.tridentity_headless.di.TransactionHistoryCallback
-import com.wibmo.tridentity_headless.di.UpdateTransactionCallback
-import org.json.JSONArray
-import org.json.JSONObject
+import java.util.concurrent.Executor
 
 /**
- * Simple demo activity for Tridentity SDK integration.
- * Buttons: Register (configSDK -> initiateRegistration), Check Status (configSDK -> checkRegistrationStatus),
- * Authenticate Transaction (configSDK -> processTransaction). Every configSDK includes full themeConfig.
+ * Demo activity for Tridentity SDK integration. Pure UI layer: reads/writes views,
+ * forwards user actions to [DemoViewModel] and renders the state/events it publishes.
+ * All SDK calls, persistence and request building live in the ViewModel/Repository.
  */
-class DemoActivity : AppCompatActivity(),
-    SimAdapter.ClickListener,
-    TransactionHistoryCallback, UpdateTransactionCallback, FetchFeaturesCallBack,
-    OfflineTransactionCallback,
-    RegistrationStatusCallBack {
+class DemoActivity : AppCompatActivity(), SimAdapter.ClickListener {
 
     private lateinit var binding: ActivityDemoBinding
-    private val sdk get() = TridentitySDK.getInstance()
+    private val viewModel: DemoViewModel by viewModels()
     private val TAG = "TridentityDemo"
 
-    private var selectedSimIndex = -1
-    private var selectedSubscriptionId = -1
-    private var simCardsList = ArrayList<SIMCardApp>()
+    private lateinit var executor: Executor
+    private lateinit var biometricPrompt: BiometricPrompt
+    private lateinit var promptInfo: BiometricPrompt.PromptInfo
+
+    private var simSelectionDialog: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -74,244 +43,140 @@ class DemoActivity : AppCompatActivity(),
         setContentView(binding.root)
         supportActionBar?.title = getString(R.string.app_name)
 
+        observeViewModel()
+        viewModel.loadSavedPreferences()
+
+        setupBiometricAuthentication()
+        binding.btnBiometricLogin.setOnClickListener { checkBiometricAvailability() }
+
         handleNotificationIntent(intent)
+        handleDeepLinkIntent(intent)
 
-        binding.btnConfig.setOnClickListener { configSdkOnly() }
-        binding.btnRegister.setOnClickListener { register() }
-        binding.btnSelectSim.setOnClickListener { selectSim() }
-        binding.btnCheckStatus.setOnClickListener { checkStatus() }
-        binding.btnTxnHistory.setOnClickListener { transactionHistory() }
+        binding.btnConfig.setOnClickListener { viewModel.configSdkOnly(this, currentInputs()) }
+        binding.btnRegister.setOnClickListener { viewModel.register(this, currentInputs()) }
+        binding.btnSelectSim.setOnClickListener { viewModel.selectSim(this, currentInputs()) }
+        binding.btnCheckStatus.setOnClickListener { viewModel.checkStatus(this, currentInputs()) }
+        binding.btnTxnHistory.setOnClickListener { viewModel.transactionHistory(this, currentInputs()) }
         binding.btnShowOfflineOTP.setOnClickListener { showOfflineOTP() }
-        binding.btnDeregister.setOnClickListener { deregister() }
+        binding.btnDeregister.setOnClickListener { viewModel.deregister(this, currentInputs()) }
+        binding.btnLogout.setOnClickListener { viewModel.sdkLogOut(this) }
+
+        viewModel.startLogoutTimer(logoutTimeoutInput())
     }
 
-    /** Builds config JSON with all base params and full themeConfig (all possible SDK theme options). */
-    private fun buildConfigJson(): JSONObject {
-        val json = JSONObject()
-        json.put("env", "UAT")
-        json.put("clientId", "<ADD YOUR CLIENT ID HERE>")
-        binding.etMobile.text?.toString()?.takeIf { it.isNotBlank() }?.let { json.put("mobileNumber", it) }
-        binding.etCif.text?.toString()?.takeIf { it.isNotBlank() }?.let { cif ->
-            json.put("cif", cif)
+    private fun observeViewModel() {
+        viewModel.resultText.observe(this) { showResult(it) }
+
+        viewModel.toastEvent.observe(this) { event ->
+            event.getContentIfNotHandled()?.let { message ->
+                val text = when (message) {
+                    is ToastMessage.Plain -> message.text
+                    is ToastMessage.Resource -> getString(message.resId, *message.args.toTypedArray())
+                }
+                Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+            }
         }
-        json.put("themeConfig", buildThemeConfig())
-        json.put("logoConfig", Gson().toJson(buildLogoConfig()))
-        return json
+
+        viewModel.savedPreferences.observe(this) { saved ->
+            saved.clientId?.takeIf { it.isNotBlank() }?.let { binding.etClientId.setText(it) }
+            saved.env?.takeIf { it.isNotBlank() }?.let { binding.etEnvId.setText(it) }
+            saved.sessionTimeout.takeIf { it > 0 }?.let { binding.etTimeoutSDK.setText(it.toString()) }
+            saved.logoutTimeout.takeIf { it > 0 }?.let { binding.etTimeoutApp.setText(it.toString()) }
+        }
+
+        viewModel.simSelectionEvent.observe(this) { event ->
+            event.getContentIfNotHandled()?.let { sims -> showSimSelectionDialog(sims) }
+        }
+
+        viewModel.autoLogoutEvent.observe(this) { event ->
+            event.getContentIfNotHandled()?.let { viewModel.sdkLogOut(this) }
+        }
     }
 
-    private fun buildLogoConfig(): LogoConfig{
-        return LogoConfig(
-            defaultLogo = R.drawable.ic_cd_bank,
-            roundedLogo = R.drawable.app_icon,
-            gifLogo = R.drawable.loading_processor
-        )
+    private fun currentInputs(): DemoFormInputs = DemoFormInputs(
+        clientId = binding.etClientId.text?.toString().orEmpty(),
+        env = binding.etEnvId.text?.toString().orEmpty(),
+        clientIdentification = binding.etClientIdentification.text?.toString().orEmpty(),
+        sessionTimeoutSdk = binding.etTimeoutSDK.text?.toString().orEmpty(),
+        mobile = binding.etMobile.text?.toString().orEmpty(),
+        cif = binding.etCif.text?.toString().orEmpty(),
+        logoutTimeout = binding.etTimeoutApp.text?.toString().orEmpty()
+    )
 
-    }
+    private fun logoutTimeoutInput(): Long =
+        binding.etTimeoutApp.text?.toString()?.toLongOrNull() ?: 0L
 
-    /** All possible themeConfig options available in the SDK. */
-    private fun buildThemeConfig(): ThemeConfig {
-        return ThemeConfig(
-            uiCustomization = UICustomization(
-                labelCustomization = LabelCustomization(
-                    headingCustomization = HeadingContentCustomization(
-                        textColor = "#000000",
-                        fontSize = 18f,
-                        fontName = ""
-                    ),
-                    subHeadingCustomization = SubHeadingCustomization(
-                        textColor = "#000000",
-                        fontSize = 14f,
-                        fontName = ""
-                    )
-                ),
-                buttonCustomization = ButtonCustomization(
-                    primaryButtonCustomization = PrimaryButtonCustomization(
-                        enabledBackgroundColor = "#9C27B0",
-                        enabledTextColor = "#FFFFFF",
-                        disabledBackgroundColor = "#F26522",
-                        disabledTextColor = "#FFFFFF"
-                    ),
-                    secondaryButtonCustomization = SecondaryButtonCustomization(
-                        enabledBackgroundColor = "#9C27B0",
-                        enabledTextColor = "#FFFFFF",
-                        disabledBackgroundColor = "#F26522",
-                        disabledTextColor = "#FFFFFF"
-                    ),
-                    buttonCornerRadius = 50,
-                    fontSize = 18f,
-                    fontName = "",
-                    buttonTextTransform = ButtonTextTransformType.DEFAULT.name
-                ),
-                toolbarCustomization = ToolbarCustomization(
-                    backgroundColor = "#25272C",
-                    textColor = "#1be077",
-                    fontSize = 10f,
-                    fontName = ""
-                )
-            ),
-            textCustomization = TextCustomization(
-                consentScreenConfiguration = ConsentScreenConfiguration(
-                    consentPopUpRegisterButtonText = "Register",
-                    consentPopUpSkipButtonText = "Skip"
-                ),
-                tncScreenConfiguration = TncScreenConfiguration(
-                    tncPopUpOkButtonText = "OK"
-                ),
+    private fun setupBiometricAuthentication() {
+        executor = ContextCompat.getMainExecutor(this)
 
-                simBindingScreenConfiguration = SimBindingScreenConfiguration(
-                    appBarText = "SIM Binding",
-                    topHeaderText = "SIM Binding",
-                    topSubHeaderText = "Verify your number",
-                    headerTextForContents = "Select SIM",
-                    subTextForContents = "An SMS may be sent for verification.",
-                    textForFullScreenSubContent = "Full screen sub content",
-                    buttonTextForProceed = "Proceed"
-                ),
-
-                transactionHistoryScreenConfiguration = TransactionHistoryScreenConfiguration(
-                    appBarText = "Transaction History",
-                    topHeaderText = "Authentication History",
-                    topSubHeaderText = "Your transactions",
-                    headerTextForContents = "Transactions",
-                    subTextForContents = "List of transactions",
-                    bottomBarTransactionsText = "Transactions",
-                    bottomBarOfflineOTPText = "Offline OTP"
-                ),
-                offlineOTPScreenConfiguration = OfflineOTPScreenConfiguration(
-                    appBarText = "Offline OTP",
-                    topHeaderText = "Offline OTP",
-                    topSubHeaderText = "Use this OTP",
-                    headerTextForContents = "OTP",
-                    subTextForContents = "Copy and use this OTP",
-                    copyText = "Copy"
-                ),
-                bottomSheetAuthenticationPopupConfiguration = BottomSheetAuthenticationPopupConfiguration(
-                    topHeaderText = "Authenticate",
-                    topSubHeaderText = "Confirm payment",
-                    headerTextForContents = "Confirm transaction",
-                    subTextForContents = "Swipe to approve.",
-                    declineButtonText = "Decline",
-                    swipeToPayButtonText = "Swipe to Pay"
-                ),
-                deRegPopupConfiguration = DeRegPopupConfiguration(
-                    topHeaderText = "De-register",
-                    topSubHeaderText = "Remove this device",
-                    headerTextForContents = "De-register device?",
-                    subTextForContents = "You will need to register again.",
-                    okButtonText = "OK",
-                    cancelButtonText = "Cancel"
-                )
-            )
-        )
-    }
-
-    private fun configSdkOnly() {
-        sdk.configSdk(this, buildConfigJson(), object : ConfigStatusCallback {
-            override fun onSuccess(event: JSONObject) {
-                runOnUiThread {
-                    showResult("Config: ${event.optString("message", "OK")}")
-                    Toast.makeText(this@DemoActivity, R.string.msg_config_success, Toast.LENGTH_SHORT).show()
-                }
+        biometricPrompt = BiometricPrompt(this, executor, object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                super.onAuthenticationError(errorCode, errString)
+                val info = viewModel.classifyBiometricError(errorCode, errString)
+                showResult(info.resultText)
+                info.toastText?.let { Toast.makeText(this@DemoActivity, it, Toast.LENGTH_SHORT).show() }
             }
-            override fun onError(code: Int, error: String) {
-                runOnUiThread {
-                    showResult("Config error [$code]: $error")
-                    Toast.makeText(this@DemoActivity, getString(R.string.msg_config_error, error), Toast.LENGTH_SHORT).show()
-                }
+
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                super.onAuthenticationSucceeded(result)
+                showResult("✅ Biometric Login Successful!")
+                Toast.makeText(this@DemoActivity, "Biometric authentication successful", Toast.LENGTH_SHORT).show()
+            }
+
+            override fun onAuthenticationFailed() {
+                super.onAuthenticationFailed()
+                showResult("Biometric: Authentication failed - try again")
             }
         })
+
+        promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Biometric Login")
+            .setSubtitle("Use your fingerprint, face, or other biometric to login")
+            .setDescription("Authenticate to access Tridentity Demo features")
+            .setNegativeButtonText("Cancel")
+            .setConfirmationRequired(false)
+            .build()
     }
 
-    /** 1. Register: configSDK -> onSuccess -> initiateRegistration; print onSuccess/onError. */
-    private fun register() {
-        sdk.configSdk(this, buildConfigJson(), object : ConfigStatusCallback {
-            override fun onSuccess(event: JSONObject) {
-                runOnUiThread {
-                    showResult("Config success -> calling initiateRegistration")
-                    Log.d(TAG, "configSDK onSuccess: $event")
-                }
-                doInitiateRegistration()
-            }
-            override fun onError(code: Int, error: String) {
-                runOnUiThread {
-                    showResult("Config error [$code]: $error")
-                    Log.e(TAG, "configSDK onError: $code - $error")
-                    Toast.makeText(this@DemoActivity, getString(R.string.msg_config_error, error), Toast.LENGTH_SHORT).show()
-                }
-            }
-        })
+    override fun onResume() {
+        super.onResume()
+        binding.root.post { setupBiometricAuthentication() }
     }
 
-    /** Select SIM: setUpSimSelector -> show SIM dialog -> setSimInfo on Proceed (like App). */
-    private fun selectSim() {
-        sdk.configSdk(this, buildConfigJson(), object : ConfigStatusCallback {
-            override fun onSuccess(event: JSONObject) {
-                runOnUiThread { showResult("Config success -> calling setUpSimSelector") }
-                doSetUpSimSelector()
-            }
-            override fun onError(code: Int, error: String) {
-                runOnUiThread {
-                    showResult("Config error [$code]: $error")
-                    Toast.makeText(this@DemoActivity, getString(R.string.msg_config_error, error), Toast.LENGTH_SHORT).show()
-                }
-            }
-        })
+    override fun onPause() {
+        super.onPause()
+        viewModel.savePreferences(currentInputs())
     }
 
-
-    private fun doSetUpSimSelector() {
-
-      //Code to get available sims in the device
-        // then call showSimUI()
-    }
-
-    private fun showSimUI(data: JSONObject) {
-        if (!data.has("simCard")) {
-            showResult("No SIM cards in response")
+    private fun checkBiometricAvailability() {
+        val result = BiometricManager.from(this).canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK)
+        val info = viewModel.classifyBiometricAvailability(result)
+        if (info == null) {
+            biometricPrompt.authenticate(promptInfo)
             return
         }
-        val simArray = JSONArray(data.getString("simCard"))
-        if (simArray.length() == 0) {
-            showResult("No SIM cards available")
-            return
-        }
-        simCardsList.clear()
-        for (i in 0 until simArray.length()) {
-            val sim = simArray.getJSONObject(i)
-            simCardsList.add(
-                SIMCardApp(
-                    id = sim.getInt("id"),
-                    subscriptionId = sim.getInt("subscriptionId"),
-                    label = sim.optString("label", "SIM ${i + 1}"),
-                    number = sim.optString("number", "")
-                )
-            )
-        }
-        if (simCardsList.size == 1) {
-            // Single SIM: auto-select and setSimInfo (simIndex=position, subscriptionId from SIM)
-            saveSimIndex(0, simCardsList[0].subscriptionId)
-        } else {
-            // Multiple SIMs: show selection dialog
-            selectedSimIndex = -1
-            selectedSubscriptionId = -1
-            showSimSelectionDialog()
-        }
+        showResult(info.resultText)
+        info.toastText?.let { Toast.makeText(this, it, Toast.LENGTH_SHORT).show() }
     }
 
-    private fun showSimSelectionDialog() {
+    private fun showOfflineOTP() {
+        viewModel.showOfflineOTP(this, currentInputs(), object : OfflineTransactionCallback {})
+    }
+
+    private fun showSimSelectionDialog(sims: List<SIMCardApp>) {
         val dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_sim_select, null)
         val dialog = AlertDialog.Builder(this)
             .setView(dialogView)
             .setCancelable(true)
             .create()
+        simSelectionDialog = dialog
 
         val simRecycler = dialogView.findViewById<androidx.recyclerview.widget.RecyclerView>(R.id.simRecycler)
         simRecycler.layoutManager = LinearLayoutManager(this)
-        simRecycler.adapter = SimAdapter(simCardsList, this)
+        simRecycler.adapter = SimAdapter(ArrayList(sims), this)
 
         dialogView.findViewById<com.google.android.material.button.MaterialButton>(R.id.btnProceed).setOnClickListener {
-            if (selectedSimIndex >= 0 && selectedSubscriptionId >= 0) {
-                saveSimIndex(selectedSimIndex, selectedSubscriptionId)  // simIndex=position, subscriptionId
+            if (viewModel.onSimSelectionConfirmed(this)) {
                 dialog.dismiss()
             } else {
                 Toast.makeText(this, "Please select a SIM", Toast.LENGTH_SHORT).show()
@@ -324,295 +189,46 @@ class DemoActivity : AppCompatActivity(),
     }
 
     override fun mOnitemClickListener(position: Int, subsId: Int) {
-        selectedSimIndex = position
-        selectedSubscriptionId = subsId
+        viewModel.onSimItemSelected(position, subsId)
     }
-
-    private fun saveSimIndex(simIndex: Int, subscriptionId: Int) {
-        val jsonObject = JSONObject()
-        jsonObject.put("subscriptionId", subscriptionId)
-        jsonObject.put("simIndex", simIndex)
-    /******
-     *
-     * SDK API CALL to SET SIM INFO
-     *
-     * *******/
-        sdk.setSimInfo(
-            this,
-            jsonObject)
-    }
-
-    private fun doInitiateRegistration() {
-        val json = JSONObject()
-        json.put("fcmToken", "")
-        json.put("mobileNumber", binding.etMobile.text?.toString() ?: "")
-        binding.etCif.text?.toString()?.takeIf { it.isNotBlank() }?.let { json.put("cif", it) }
-        sdk.initiateRegistration(this, json, object : RegistrationStatusCallBack {
-            override fun onSuccess(event: JSONObject) {
-                runOnUiThread {
-                    showResult("Register onSuccess: $event")
-                    Log.d(TAG, "initiateRegistration onSuccess: $event")
-                    Toast.makeText(this@DemoActivity, R.string.msg_register_success, Toast.LENGTH_SHORT).show()
-                }
-            }
-            override fun onSuccess(event: String) {
-                runOnUiThread {
-                    showResult("Register onSuccess: $event")
-                    Log.d(TAG, "initiateRegistration onSuccess (String): $event")
-                }
-            }
-            override fun onError(code: Int, error: String) {
-                runOnUiThread {
-                    showResult("Register onError [$code]: $error")
-                    Log.e(TAG, "initiateRegistration onError: $code - $error")
-                    Toast.makeText(this@DemoActivity, getString(R.string.msg_register_error, error), Toast.LENGTH_SHORT).show()
-                }
-            }
-        })
-    }
-
-    /** 2. Check Registration Status: configSDK -> onSuccess -> checkRegistrationStatus. */
-    private fun checkStatus() {
-        sdk.configSdk(this, buildConfigJson(), object : ConfigStatusCallback {
-            override fun onSuccess(event: JSONObject) {
-                runOnUiThread { showResult("Config success -> calling checkRegistrationStatus") }
-                Log.d(TAG, "configSDK onSuccess: $event")
-                doCheckRegistrationStatus()
-            }
-            override fun onError(code: Int, error: String) {
-                runOnUiThread {
-                    showResult("Config error [$code]: $error")
-                    Log.e(TAG, "configSDK onError: $code - $error")
-                    Toast.makeText(this@DemoActivity, getString(R.string.msg_config_error, error), Toast.LENGTH_SHORT).show()
-                }
-            }
-        })
-    }
-
-    private fun doCheckRegistrationStatus() {
-        val json = JSONObject()
-        json.put("env", "UAT")
-        json.put("clientId", "<ADD YOUR CLIENT ID HERE>")
-        binding.etMobile.text?.toString()?.takeIf { it.isNotBlank() }?.let { json.put("mobileNumber", it) }
-        binding.etCif.text?.toString()?.takeIf { it.isNotBlank() }?.let { json.put("cif", it) }
-        sdk.checkRegistrationStatus(this, json, object : RegistrationStatusCallBack {
-            override fun onSuccess(event: JSONObject) {
-                runOnUiThread {
-                    showResult("CheckStatus onSuccess: $event")
-                    Log.d(TAG, "checkRegistrationStatus onSuccess: $event")
-                    Toast.makeText(this@DemoActivity, getString(R.string.msg_status_success, event.toString()), Toast.LENGTH_SHORT).show()
-                }
-            }
-            override fun onSuccess(event: String) {
-                runOnUiThread {
-                    showResult("CheckStatus onSuccess: $event")
-                    Log.d(TAG, "checkRegistrationStatus onSuccess (String): $event")
-                }
-            }
-            override fun onError(code: Int, error: String) {
-                runOnUiThread {
-                    showResult("CheckStatus onError [$code]: $error")
-                    Log.e(TAG, "checkRegistrationStatus onError: $code - $error")
-                    Toast.makeText(this@DemoActivity, getString(R.string.msg_status_error, error), Toast.LENGTH_SHORT).show()
-                }
-            }
-        })
-    }
-
-
-    private fun transactionHistory() {
-        sdk.configSdk(this, buildConfigJson(), object : ConfigStatusCallback {
-            override fun onSuccess(event: JSONObject) {
-                runOnUiThread { showResult("Config success -> calling getTransactionHistory") }
-                doTransactionHistory()
-            }
-            override fun onError(code: Int, error: String) {
-                runOnUiThread {
-                    showResult("Config error [$code]: $error")
-                    Toast.makeText(this@DemoActivity, getString(R.string.msg_config_error, error), Toast.LENGTH_SHORT).show()
-                }
-            }
-        })
-    }
-
-    /** 6. Show Offline OTP: configSDK -> onSuccess -> showOfflineOTP (navigates to Offline OTP screen). */
-    private fun showOfflineOTP() {
-        sdk.configSdk(this, buildConfigJson(), object : ConfigStatusCallback {
-            override fun onSuccess(event: JSONObject) {
-                runOnUiThread { showResult("Config success -> calling showOfflineOTP") }
-                val json = JSONObject()
-                binding.etCif.text?.toString()?.takeIf { it.isNotBlank() }?.let { json.put("customerId", it) }
-                sdk.showOfflineOTP(this@DemoActivity, json, this@DemoActivity)
-            }
-            override fun onError(code: Int, error: String) {
-                runOnUiThread {
-                    showResult("Config error [$code]: $error")
-                    Toast.makeText(this@DemoActivity, getString(R.string.msg_config_error, error), Toast.LENGTH_SHORT).show()
-                }
-            }
-        })
-    }
-
-    /** 7. Deregister: configSDK -> onSuccess -> deRegistration (removes device registration). */
-    private fun deregister() {
-        sdk.configSdk(this, buildConfigJson(), object : ConfigStatusCallback {
-            override fun onSuccess(event: JSONObject) {
-                runOnUiThread { showResult("Config success -> calling deRegistration") }
-                Log.d(TAG, "configSDK onSuccess -> deRegistration")
-                sdk.deRegistration(this@DemoActivity, object : DeregisterCallBack {
-                    override fun onSuccess(event: JSONObject) {
-                        runOnUiThread {
-                            showResult("Deregister onSuccess: ${event.optString("message", event.toString())}")
-                            Log.d(TAG, "deRegistration onSuccess: $event")
-                            Toast.makeText(this@DemoActivity, R.string.msg_deregister_success, Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                    override fun onSuccess(event: String) {
-                        runOnUiThread {
-                            showResult("Deregister onSuccess: $event")
-                            Log.d(TAG, "deRegistration onSuccess (String): $event")
-                            Toast.makeText(this@DemoActivity, R.string.msg_deregister_success, Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                    override fun onError(error: String) {
-                        runOnUiThread {
-                            showResult("Deregister onError: $error")
-                            Log.e(TAG, "deRegistration onError: $error")
-                            Toast.makeText(this@DemoActivity, getString(R.string.msg_deregister_error, error), Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                    override fun onError(code: Int, error: String) {
-                        runOnUiThread {
-                            showResult("Deregister onError [$code]: $error")
-                            Log.e(TAG, "deRegistration onError: $code - $error")
-                            Toast.makeText(this@DemoActivity, getString(R.string.msg_deregister_error, error), Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                })
-            }
-            override fun onError(code: Int, error: String) {
-                runOnUiThread {
-                    showResult("Config error [$code]: $error")
-                    Log.e(TAG, "configSDK onError: $code - $error")
-                    Toast.makeText(this@DemoActivity, getString(R.string.msg_config_error, error), Toast.LENGTH_SHORT).show()
-                }
-            }
-        })
-    }
-
-    private fun doTransactionHistory() {
-        val json = JSONObject()
-        binding.etCif.text?.toString()?.takeIf { it.isNotBlank() }?.let { json.put("customerId", it) }
-        sdk.getTransactionHistory(this, json, this)
-    }
-
-
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleDeepLinkIntent(intent)
         handleNotificationIntent(intent)
     }
 
-    /**
-     * Handle push notification data when user taps notification (launches DemoActivity with extras).
-     * Flow: configSdk -> checkRegistrationStatus -> processTransaction (like HomeActivity).
-     */
     private fun handleNotificationIntent(intent: Intent?) {
-        val txnId = intent?.getStringExtra(DemoFirebaseMessagingService.EXTRA_TXN_ID)
-        if (txnId.isNullOrBlank()) return
+        val dataMap = viewModel.extractNotificationPayload(intent) ?: return
+        intent?.replaceExtras(Bundle())
+        intent?.let { setIntent(it) }
+        showResult("Push: ${dataMap["txnId"]} - ${dataMap["merchantName"]} ${dataMap["amount"]}")
+        viewModel.processTransaction(this, currentInputs(), dataMap)
+    }
 
-        val dataMap = mutableMapOf<String, String>()
-        dataMap["action"] = intent?.getStringExtra(DemoFirebaseMessagingService.EXTRA_ACTION) ?: ""
-        dataMap["amount"] = intent?.getStringExtra(DemoFirebaseMessagingService.EXTRA_AMOUNT) ?: ""
-        dataMap["detail"] = intent?.getStringExtra(DemoFirebaseMessagingService.EXTRA_DETAIL) ?: ""
-        dataMap["txnTime"] = intent?.getStringExtra(DemoFirebaseMessagingService.EXTRA_TXN_TIME) ?: ""
-        dataMap["expireTime"] = intent?.getStringExtra(DemoFirebaseMessagingService.EXTRA_EXPIRE_TIME) ?: ""
-        dataMap["title"] = intent?.getStringExtra(DemoFirebaseMessagingService.EXTRA_TITLE) ?: ""
-        dataMap["merchantName"] = intent?.getStringExtra(DemoFirebaseMessagingService.EXTRA_MERCHANT_NAME) ?: ""
-        dataMap["authType"] = intent?.getStringExtra(DemoFirebaseMessagingService.EXTRA_AUTH_TYPE) ?: ""
-        dataMap["txnId"] = txnId
-
-        showResult("Push: $txnId - ${dataMap["merchantName"]} ${dataMap["amount"]}")
-
-        sdk.configSdk(this, buildConfigJson(), object : ConfigStatusCallback {
-            override fun onSuccess(event: JSONObject) {
-                Log.d(TAG, "handleNotificationIntent configSdk onSuccess")
-                sdk.checkRegistrationStatus(
-                    applicationContext,
-                    buildConfigJson(),
-                    object : RegistrationStatusCallBack {
-                        override fun onSuccess(event: JSONObject) {
-                            Log.d(TAG, "handleNotificationIntent checkRegistrationStatus onSuccess")
-                            sdk.processTransaction(
-                                applicationContext,
-                                dataMap,
-                                object : UpdateTransactionCallback {
-                                    override fun onNotificationClick(remoteMessage: Map<String, String>) {
-                                        Log.d(TAG, "onNotificationClick")
-                                    }
-                                    override fun onSuccess(event: JSONObject) {
-                                        runOnUiThread {
-                                            showResult("Transaction: ${event.optString("message", "OK")}")
-                                            Toast.makeText(this@DemoActivity, R.string.msg_txn_success, Toast.LENGTH_SHORT).show()
-                                            dataMap.clear()
-                                            intent?.replaceExtras(Bundle())
-                                        }
-                                    }
-                                    override fun onSuccess(event: String) {
-                                        runOnUiThread {
-                                            showResult("Transaction: $event")
-                                            dataMap.clear()
-                                            intent?.replaceExtras(Bundle())
-                                        }
-                                    }
-                                    override fun onError(error: String) {
-                                        runOnUiThread {
-                                            showResult("Transaction error: $error")
-                                            Toast.makeText(this@DemoActivity, getString(R.string.msg_txn_error, error), Toast.LENGTH_SHORT).show()
-                                            dataMap.clear()
-                                            intent?.replaceExtras(Bundle())
-                                        }
-                                    }
-                                },
-                                false
-                            )
-                        }
-                        override fun onSuccess(event: String) {
-                            runOnUiThread { showResult("CheckStatus: $event")
-                                dataMap.clear()
-                                intent?.replaceExtras(Bundle())
-                            }
-                        }
-                        override fun onError(code: Int, error: String) {
-                            runOnUiThread {
-                                showResult("CheckStatus error: $error")
-                                Log.e(TAG, "checkRegistrationStatus onError: $code - $error")
-                                dataMap.clear()
-                                intent?.replaceExtras(Bundle())
-                            }
-                        }
-                    }
-                )
-            }
-            override fun onError(code: Int, error: String) {
-                runOnUiThread {
-                    showResult("Config error: $error")
-                    Log.e(TAG, "handleNotificationIntent configSdk onError: $code - $error")
-                    dataMap.clear()
-                    intent?.replaceExtras(Bundle())
-                }
-            }
-        })
+    private fun handleDeepLinkIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.path != "/transactions/history") return
+        val txnId = data.getQueryParameter("txnId")?.trim()
+        if (txnId.isNullOrEmpty()) {
+            viewModel.transactionHistory(this, currentInputs())
+            return
+        }
+        viewModel.showDeepLinkResult(txnId)
+        viewModel.processTransaction(this, currentInputs(), mapOf("txnId" to txnId))
     }
 
     private fun showResult(text: String) {
-        runOnUiThread {
-            binding.tvLog.visibility = android.view.View.VISIBLE
-            binding.tvLog.text = text
-            binding.root.post {
-                binding.root.fullScroll(android.view.View.FOCUS_DOWN)
-            }
+        binding.tvLog.visibility = android.view.View.VISIBLE
+        binding.tvLog.text = text
+        binding.root.post {
+            binding.root.fullScroll(android.view.View.FOCUS_DOWN)
         }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        viewModel.cancelLogoutTimer()
     }
 }

@@ -38,13 +38,21 @@ class DemoFirebaseMessagingService : FirebaseMessagingService() {
     }
 
     private fun handleDataPayload(data: Map<String, String>) {
-            // Show custom notification, launch DemoActivity on tap
+            // Show custom notification, launch MainActivity on tap
             showNotificationAndLaunchActivity(data)
 
     }
 
     private fun showNotificationAndLaunchActivity(data: Map<String, String>) {
-        val id = notificationId.incrementAndGet()
+        // Use unique id per transaction so each notification has its own PendingIntent with correct extras.
+        // Otherwise Android reuses the same PendingIntent and the tapped notification delivers old data.
+        val txnId = data["txnId"] ?: ""
+        println("Rahul Notification data: $data")
+        val id = if (txnId.isNotBlank()) {
+            txnId.hashCode().and(0x7FFFFFFF) // positive int, unique per txn
+        } else {
+            notificationCounter.incrementAndGet().and(0x7FFFFFFF)
+        }
         val notificationIntent = Intent(this, DemoActivity::class.java).apply {
             putExtra(EXTRA_ACTION, data["action"])
             putExtra(EXTRA_TXN_ID, data["txnId"])
@@ -53,8 +61,11 @@ class DemoFirebaseMessagingService : FirebaseMessagingService() {
             putExtra(EXTRA_MERCHANT_NAME, data["merchantName"])
             putExtra(EXTRA_AMOUNT, data["amount"])
             putExtra(EXTRA_AUTH_TYPE, data["authType"])
+            data["otp"]?.let { putExtra(EXTRA_OTP, it) }
+            data["otpExpiry"]?.let { putExtra(EXTRA_OTP_EXPIRY, it) }
             putExtra(EXTRA_TXN_TIME, data["txnTime"])
             putExtra(EXTRA_EXPIRE_TIME, data["expireTime"])
+            data["lastFourDigits"]?.let { putExtra("lastFourDigits", it) }
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -62,7 +73,7 @@ class DemoFirebaseMessagingService : FirebaseMessagingService() {
             this,
             id,
             notificationIntent,
-            PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val channelId = "tridentity_demo_channel"
         val defaultSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
@@ -90,6 +101,7 @@ class DemoFirebaseMessagingService : FirebaseMessagingService() {
 
 
     private fun registerFcmWithSdk(token: String) {
+        println("$TAG registerFcmWithSdk method with $token")
         TridentitySDK.getInstance().registerFCM(
             applicationContext,
             token,
@@ -120,7 +132,8 @@ class DemoFirebaseMessagingService : FirebaseMessagingService() {
         private const val PREFS_NAME = "demo_app_prefs"
         const val KEY_FCM_TOKEN = "fcm_token"
 
-        private val notificationId = AtomicInteger(0)
+        private val notificationId = System.currentTimeMillis()
+        private val notificationCounter = AtomicInteger(0)
 
         const val EXTRA_ACTION = "action"
         const val EXTRA_TXN_ID = "txnId"
@@ -131,6 +144,8 @@ class DemoFirebaseMessagingService : FirebaseMessagingService() {
         const val EXTRA_AUTH_TYPE = "authType"
         const val EXTRA_TXN_TIME = "txnTime"
         const val EXTRA_EXPIRE_TIME = "expireTime"
+        const val EXTRA_OTP = "otp"
+        const val EXTRA_OTP_EXPIRY = "otpExpiry"
 
     }
 }
